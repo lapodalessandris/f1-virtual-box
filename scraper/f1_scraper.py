@@ -1067,7 +1067,10 @@ class F1DataExtractor:
             )
 
             output_file = self.output_dir / f"{session_id}_circuit_animated.csv"
-            animated.write_csv(output_file)
+            # Route via _write_csv so the BigQuery loader (if configured)
+            # picks it up. Without this the data is written to disk only,
+            # bypassing the BQ load entirely.
+            self._write_csv(animated, output_file)
             print(f"  → Animated circuit saved ({animated.height // 1000}k rows)")
 
         except Exception as e:
