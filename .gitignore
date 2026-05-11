@@ -43,3 +43,8 @@ dbt/.user.yml
 
 # Logs
 *.log
+
+# Scraper local outputs — data goes to BigQuery, not disk
+scraper/f1_data/
+scraper/f1_tableau_data/
+scraper/fastf1_cache/

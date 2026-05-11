@@ -147,10 +147,14 @@ def get_track_angle(session):
 class F1DataExtractor:
     """Extracts comprehensive F1 session data and saves to CSV files."""
 
-    def __init__(self, output_dir='f1_tableau_data'):
+    def __init__(self, output_dir='f1_data', bq_loader=None):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Output directory: {self.output_dir.absolute()}")
+        self.bq_loader = bq_loader  # if set, _write_csv routes to BigQuery instead
+        if bq_loader is None:
+            print(f"Output directory: {self.output_dir.absolute()}")
+        else:
+            print(f"Output: BigQuery (project={bq_loader.project_id}, dataset={bq_loader.dataset})")
 
     # ── Public entry points ────────────────────────────────────────────────────
 
@@ -223,15 +227,33 @@ class F1DataExtractor:
             return None
 
     def extract_season_schedule(self, year):
-        """Extract and save the season calendar."""
+        """
+        Extract and save the season calendar.
+
+        The schedule has no session_id natively (it lists all sessions
+        of all events). We inject a session-level synthetic id so the
+        BigQueryLoader can apply its idempotent DELETE+APPEND pattern:
+        re-running the scraper rewrites the whole season's schedule
+        atomically.
+        """
         try:
             schedule = fastf1.get_event_schedule(year)
             schedule['year'] = year
+
+            # Datetime64 columns get serialized as strings — same as
+            # the original behaviour, but explicit. tz-aware columns
+            # (Session*Date) keep their offset in the string form.
             for col in schedule.select_dtypes(include=['datetime64']).columns:
                 schedule[col] = schedule[col].astype(str)
 
+            # Synthetic session_id for the whole season's schedule.
+            # All rows share it: the loader treats the schedule as one
+            # logical "session" for idempotency purposes.
+            session_id = f"{year}_season_schedule"
+            schedule['session_id'] = session_id
+
             df_pl = self._pandas_to_polars(schedule)
-            self._write_csv(df_pl, self.output_dir / f"{year}_season_schedule.csv")
+            self._write_csv(df_pl, self.output_dir / f"{session_id}.csv")
             print(f"✓ Season schedule saved ({len(schedule)} events)")
             return schedule
         except Exception as e:
@@ -301,6 +323,43 @@ class F1DataExtractor:
             return df
 
     def _write_csv(self, df, filepath):
+        """
+        If a BigQuery loader is configured, route to BQ instead of CSV.
+        The filepath stem becomes the table name (e.g. session_id_laps -> 'laps').
+        """
+        if self.bq_loader is not None:
+            # filepath is like '.../2026_Japanese_Grand_Prix_R_laps.csv'
+            # We need: table_name='laps', session_id='2026_Japanese_Grand_Prix_R'
+            stem = Path(filepath).stem  # '2026_Japanese_Grand_Prix_R_laps'
+            # Find session_id by stripping the trailing table-name suffix.
+            # All multi-table outputs follow pattern: {session_id}_{table}.
+            # Season schedule is the only one that doesn't carry a session_id.
+            if stem.endswith('_season_schedule'):
+                # No session_id — use a synthetic one based on the year.
+                year = stem.split('_')[0]
+                session_id = f"{year}_season_schedule"
+                table_name = 'season_schedule'
+            else:
+                # Try known table suffixes longest-first to disambiguate
+                # (e.g. 'session_status' before 'status').
+                known_tables = [
+                    'circuit_animated', 'circuit_layout', 'race_control',
+                    'session_info', 'session_status', 'track_status',
+                    'telemetry', 'weather', 'results', 'radio', 'laps',
+                ]
+                table_name = None
+                for t in sorted(known_tables, key=len, reverse=True):
+                    if stem.endswith(f'_{t}'):
+                        table_name = t
+                        session_id = stem[: -(len(t) + 1)]
+                        break
+                if table_name is None:
+                    raise ValueError(f"Cannot derive table name from '{stem}'")
+
+            self.bq_loader.load(df, table_name, session_id)
+            return
+
+        # Fallback: original CSV behaviour
         if isinstance(df, pl.DataFrame):
             df.write_csv(filepath)
         else:
@@ -410,6 +469,22 @@ class F1DataExtractor:
                                 # the enrichment for this lap, keep
                                 # the base car_data.
                                 pass
+
+                            # Per-lap distance integration.
+                            # The FastF1 docs explicitly recommend doing
+                            # this per-lap to avoid integration error
+                            # piling up across the whole session.
+                            # Each lap's Distance restarts at 0 — that's
+                            # intentional. To get a "session-cumulative"
+                            # distance you'd add (lap_number - 1) * lap_length,
+                            # but that's better done in dbt where laps and
+                            # telemetry can be joined.
+                            try:
+                                lap_car = lap_car.add_distance()
+                                lap_car = lap_car.add_relative_distance()
+                            except Exception:
+                                pass
+
                             car_pieces.append(lap_car)
                         except Exception:
                             continue
@@ -429,11 +504,19 @@ class F1DataExtractor:
 
                     if not car.empty and 'SessionTime' in car.columns \
                             and 'SessionTime' in df.columns:
+                        # 'Source' exists on both pos and car; rename car's to
+                        # avoid the merge_asof '_x'/'_y' suffix dance.
+                        if 'Source' in car.columns:
+                            car = car.rename(columns={'Source': 'Source_car'})
+
                         car_cols = [c for c in
                                     ['SessionTime', 'Speed', 'RPM', 'nGear',
                                      'Throttle', 'Brake', 'DRS',
-                                     'DriverAhead', 'DistanceToDriverAhead']
+                                     'DriverAhead', 'DistanceToDriverAhead',
+                                     'Source_car',
+                                     'Distance', 'RelativeDistance']
                                     if c in car.columns]
+                        
                         df = pd.merge_asof(
                             df.sort_values('SessionTime'),
                             car[car_cols].sort_values('SessionTime'),
@@ -738,6 +821,59 @@ class F1DataExtractor:
                 corners_pl = pl.from_pandas(corners)
             except Exception as e:
                 print(f"    ! Could not extract corner markers: {e}")
+            
+            # Marshal lights & marshal sectors — same schema as corners.
+            # Both use circuit_info, both need to be rotated by the same
+            # angle to share the layout's coordinate frame.
+            #
+            # Marshal lights: positions of the marshal posts' flag lights
+            # around the circuit. Useful for visualizing local flag zones.
+            #
+            # Marshal sectors: subdivisions of the track for marshalling
+            # purposes. Not the same as timing sectors (Sector 1/2/3) —
+            # there are usually 18–22 marshal sectors per circuit.
+            
+            marshal_lights_pl = None
+            marshal_sectors_pl = None
+            try:
+                marshal_lights = circuit_info.marshal_lights.copy()
+                if {'X', 'Y'}.issubset(marshal_lights.columns):
+                    marshal_lights['X'], marshal_lights['Y'] = rotate_xy(
+                        marshal_lights['X'].values,
+                        marshal_lights['Y'].values,
+                        track_angle,
+                    )
+                marshal_lights['session_id'] = session_id
+                marshal_lights['type'] = 'marshal_light'
+                for col in ['X', 'Y', 'Z', 'Distance', 'Angle', 'Sector', 'Number']:
+                    if col in marshal_lights.columns:
+                        marshal_lights[col] = marshal_lights[col].astype('float64')
+                    elif col in ['X', 'Y', 'Z', 'Distance']:
+                        marshal_lights[col] = 0.0
+                marshal_lights_pl = pl.from_pandas(marshal_lights)
+                print(f"     Marshal lights: {len(marshal_lights)} points")
+            except Exception as e:
+                print(f"    ! Could not extract marshal lights: {e}")
+
+            try:
+                marshal_sectors = circuit_info.marshal_sectors.copy()
+                if {'X', 'Y'}.issubset(marshal_sectors.columns):
+                    marshal_sectors['X'], marshal_sectors['Y'] = rotate_xy(
+                        marshal_sectors['X'].values,
+                        marshal_sectors['Y'].values,
+                        track_angle,
+                    )
+                marshal_sectors['session_id'] = session_id
+                marshal_sectors['type'] = 'marshal_sector'
+                for col in ['X', 'Y', 'Z', 'Distance', 'Angle', 'Sector', 'Number']:
+                    if col in marshal_sectors.columns:
+                        marshal_sectors[col] = marshal_sectors[col].astype('float64')
+                    elif col in ['X', 'Y', 'Z', 'Distance']:
+                        marshal_sectors[col] = 0.0
+                marshal_sectors_pl = pl.from_pandas(marshal_sectors)
+                print(f"     Marshal sectors: {len(marshal_sectors)} points")
+            except Exception as e:
+                print(f"    ! Could not extract marshal sectors: {e}")
 
             # Finish line markers (TWO of them, both written to the file).
             #
@@ -847,9 +983,15 @@ class F1DataExtractor:
 
             # Combine everything into one circuit_layout file so all
             # spatial markers travel together. Tableau filters by `type`.
+            # Combine everything into one circuit_layout file so all
+            # spatial markers travel together. Tableau filters by `type`.
             parts = [layout_pl]
             if corners_pl is not None:
                 parts.append(corners_pl)
+            if marshal_lights_pl is not None:
+                parts.append(marshal_lights_pl)
+            if marshal_sectors_pl is not None:
+                parts.append(marshal_sectors_pl)
             if finish_geometric_pl is not None:
                 parts.append(finish_geometric_pl)
             if finish_visual_pl is not None:
@@ -1243,18 +1385,12 @@ class F1DataExtractor:
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 def main():
-    """Standalone entry point: extract all R sessions of a season."""
+    """Legacy entry point — still works for ad-hoc full-season CSV extraction."""
     extractor = F1DataExtractor(output_dir='f1_tableau_data')
     print("=" * 60)
-    print("EXTRACTING F1 SEASON DATA")
+    print("EXTRACTING F1 SEASON DATA (legacy CSV mode)")
     print("=" * 60)
-
     extractor.extract_full_season(2026, sessions=['R'])
-
-    print("\n" + "=" * 60)
-    print("EXTRACTION COMPLETE")
-    print(f"Files saved to: {extractor.output_dir.absolute()}")
-    print("=" * 60)
 
 
 if __name__ == "__main__":
