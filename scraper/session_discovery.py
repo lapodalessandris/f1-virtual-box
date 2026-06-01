@@ -99,6 +99,80 @@ def _get_completed_events(year: int, now: datetime) -> pd.DataFrame:
     return completed
 
 
+def _build_session_info(
+    year: int,
+    event_row: pd.Series,
+    session_type: str,
+) -> SessionInfo:
+    """Construct a SessionInfo from a schedule row + session type."""
+    event_name   = event_row['EventName']
+    round_number = int(event_row['RoundNumber'])
+    event_date   = event_row['_event_date_utc'].to_pydatetime()
+
+    session_code = _SESSION_TYPE_TO_CODE.get(session_type, session_type)
+    session_id   = f"{year}_{event_name.replace(' ', '_')}_{session_code}"
+
+    return SessionInfo(
+        session_id   = session_id,
+        year         = year,
+        round_number = round_number,
+        event_name   = event_name,
+        session_type = session_type,
+        session_code = session_code,
+        event_date   = event_date,
+    )
+
+
+def discover_season_sessions(
+    year: "int | None" = None,
+    session_type: str = "Race",
+) -> "list[SessionInfo]":
+    """
+    Find every completed F1 session of `session_type` in a season.
+
+    Unlike discover_latest_session, this ignores the lookback window and
+    returns ALL completed events for the year, oldest-first. Used for a
+    full-season ingestion / backfill.
+
+    Args:
+        year         : season to scan (defaults to the current year).
+        session_type : "Race" or "Sprint". For "Sprint", conventional
+                       weekends (no sprint) are skipped automatically.
+
+    Returns:
+        A list of SessionInfo, ordered oldest → newest. Empty if no
+        completed events exist for the year.
+    """
+    now  = datetime.now(timezone.utc)
+    year = year or now.year
+
+    log.info(
+        "Scanning FastF1 schedule for ALL %s sessions in %d …",
+        session_type, year,
+    )
+
+    completed = _get_completed_events(year, now)
+    if completed.empty:
+        log.info("No completed events found in the %d schedule.", year)
+        return []
+
+    completed_sorted = completed.sort_values('_event_date_utc', ascending=True)
+
+    out: "list[SessionInfo]" = []
+    for _, event_row in completed_sorted.iterrows():
+        event_format = event_row.get('EventFormat', 'conventional')
+
+        # Sprint requested but this is a conventional weekend → skip.
+        if session_type == "Sprint" and event_format == 'conventional':
+            continue
+
+        out.append(_build_session_info(year, event_row, session_type))
+
+    log.info("Discovered %d completed %s session(s) for %d.",
+             len(out), session_type, year)
+    return out
+
+
 def discover_latest_session(
     lookback_days: int = 14,
     session_type: str = "Race",
@@ -157,24 +231,14 @@ def discover_latest_session(
         if session_type == "Sprint" and event_format == 'conventional':
             continue
 
-        session_code = _SESSION_TYPE_TO_CODE.get(session_type, session_type)
-        session_id = f"{year}_{event_name.replace(' ', '_')}_{session_code}"
+        info = _build_session_info(year, event_row, session_type)
 
         log.info(
             "Discovered: %s (round %d, format=%s, date=%s)",
-            session_id, round_number, event_format,
+            info.session_id, round_number, event_format,
             event_date.strftime('%Y-%m-%d'),
         )
-
-        return SessionInfo(
-            session_id   = session_id,
-            year         = year,
-            round_number = round_number,
-            event_name   = event_name,
-            session_type = session_type,
-            session_code = session_code,
-            event_date   = event_date,
-        )
+        return info
 
     log.info(
         "No %s sessions found within the last %d days.",
