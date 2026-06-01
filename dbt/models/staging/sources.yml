@@ -1,0 +1,133 @@
+# ┌─────────────────────────────────────────────────────────────────────┐
+# │ Sources — raw tables produced by the FastF1 scraper.                │
+# │                                                                     │
+# │ Reference these from staging models as:                             │
+# │   FROM {{ source('f1_raw', 'laps') }}                               │
+# │                                                                     │
+# │ The 'f1_raw' string is the source NAME (our internal label).        │
+# │ The 'database' and 'schema' below tell dbt where to actually look.  │
+# └─────────────────────────────────────────────────────────────────────┘
+
+version: 2
+
+sources:
+
+  - name: f1_raw
+    description: >
+      Raw F1 data extracted weekly by the FastF1 scraper.
+      One layer below dbt — these tables are produced by external code
+      and we treat their structure as the contract we depend on.
+
+    # Where these tables actually live in BigQuery.
+    # 'database' in BQ-speak is the project ID; 'schema' is the dataset.
+    database: "{{ env_var('GCP_PROJECT_ID', 'f1-virtual-box') }}"
+    schema: f1_raw
+
+    # If a staging model is not refreshed for this long, dbt flags the
+    # source as stale when you run `dbt source freshness`. Useful in CI
+    # to catch silently-broken scrapers.
+    # We only set this on session-scoped tables, not on season_schedule
+    # (which is whole-season and updated weekly).
+    freshness:
+      warn_after: { count: 8,  period: day }
+      error_after: { count: 180, period: day }
+   
+    # Which column tells us "when was this last updated"? For our raw
+    # tables we don't have a load timestamp, so we use a session-level
+    # approximation: any row's session_id implies it was loaded with
+    # that session. We'll skip freshness checks for now and revisit
+    # later if needed.
+    loaded_at_field: null
+
+    tables:
+
+      - name: session_info
+        description: "One row per session. Grain: session_id. The session-level dimension."
+        columns:
+          - name: session_id
+            description: "Canonical key, e.g. '2026_Miami_Grand_Prix_R'."
+            data_tests:
+              - unique
+              - not_null
+
+      - name: laps
+        description: "Per-driver lap timing. Grain: (session_id, driver, lap_number)."
+        columns:
+          - name: session_id
+            data_tests:
+              - not_null
+
+      - name: results
+        description: "Final classification of each session. Grain: (session_id, driver_number)."
+        columns:
+          - name: session_id
+            data_tests:
+              - not_null
+
+      - name: weather
+        description: "Time-series weather samples. Grain: (session_id, Time_seconds)."
+        columns:
+          - name: session_id
+            data_tests:
+              - not_null
+
+      - name: track_status
+        description: "Flag and safety-car events as a time-series. Grain: (session_id, Time_seconds)."
+        columns:
+          - name: session_id
+            data_tests:
+              - not_null
+
+      - name: session_status
+        description: "Session-level status changes (started, aborted, finished, etc.)."
+        columns:
+          - name: session_id
+            data_tests:
+              - not_null
+
+      - name: race_control
+        description: "Race control messages: investigations, penalties, restart announcements."
+        columns:
+          - name: session_id
+            data_tests:
+              - not_null
+
+      - name: telemetry
+        description: "Per-driver car + position telemetry, downsampled. Grain: (session_id, Driver, Time_seconds)."
+        columns:
+          - name: session_id
+            data_tests:
+              - not_null
+
+      - name: circuit_layout
+        description: >
+          Static circuit geometry. Heterogeneous: filter by `type` column.
+          Values: 'track_layout', 'corner_marker', 'marshal_light',
+          'marshal_sector', 'finish_line_geometric', 'finish_line_visual'.
+        columns:
+          - name: session_id
+            description: "Canonical key, e.g. '2026_Miami_Grand_Prix_R'."
+            data_tests:
+              - not_null  
+
+      - name: circuit_animated
+        description: >
+          Time-expanded circuit for Tableau Page Animations.
+          Cross-product of the layout with a 1Hz session timeline,
+          plus current flag color.
+        columns:
+          - name: session_id                    
+            description: "Canonical key, e.g. '2026_Miami_Grand_Prix_R'."
+            data_tests:
+              - not_null        
+
+      - name: season_schedule
+        description: >
+          Full season calendar (current year). Includes upcoming events,
+          all session names + dates (Practice/Qualifying/Race), and
+          F1ApiSupport flag. Synthetic session_id: '{year}_season_schedule'.
+        
+      - name: radio
+        description: >
+          Team Radio messages scraped from a website. Grain: (session_id, time_message, driver).
+          Note: this is not a complete record of all radio messages, just the ones that were scraped successfully.

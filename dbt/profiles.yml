@@ -1,0 +1,37 @@
+# ┌─────────────────────────────────────────────────────────────────────┐
+# │ Connection profile for BigQuery                                     │
+# │                                                                     │
+# │ This file tells dbt HOW to connect. Two targets:                    │
+# │   - dev: for local development on your laptop (OAuth via gcloud)    │
+# │   - prod: for CI runs on GitHub Actions (OAuth via WIF)             │
+# │                                                                     │
+# │ Both use 'oauth' method: dbt picks up Application Default           │
+# │ Credentials (ADC) from the environment. No JSON key files anywhere. │
+# │                                                                     │
+# │ env_var('NAME', 'default') reads from environment, falls back to    │
+# │ the second argument if unset.                                       │
+# └─────────────────────────────────────────────────────────────────────┘
+
+f1_virtual_box:
+  target: dev    # default target if you don't pass --target on the CLI
+  outputs:
+
+    dev:
+      type:      bigquery
+      method:    oauth
+      project:   "{{ env_var('GCP_PROJECT_ID', 'f1-virtual-box') }}"
+      dataset:   f1_marts #pippo_lab
+      location:  "{{ env_var('BQ_LOCATION', 'europe-west1') }}"
+      threads:   4
+      timeout_seconds: 300
+      priority:  interactive
+
+    prod:
+      type:      bigquery
+      method:    oauth
+      project:   "{{ env_var('GCP_PROJECT_ID') }}"        # no fallback in prod
+      dataset:   f1_marts
+      location:  "{{ env_var('BQ_LOCATION', 'europe-west1') }}"
+      threads:   4
+      timeout_seconds: 600
+      priority:  interactive

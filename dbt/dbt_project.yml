@@ -1,0 +1,51 @@
+# ┌─────────────────────────────────────────────────────────────────────┐
+# │ dbt project manifest                                                │
+# │                                                                     │
+# │ Tells dbt: the project name, where files live, and what defaults    │
+# │ apply to every model unless overridden.                             │
+# └─────────────────────────────────────────────────────────────────────┘
+
+name: 'f1_virtual_box'
+version: '1.0.0'
+config-version: 2
+
+# Which entry in profiles.yml to use for the connection.
+# Profile names link dbt_project.yml ↔ profiles.yml.
+profile: 'f1_virtual_box'
+
+# Where dbt looks for things.
+model-paths:    ["models"]
+analysis-paths: ["analyses"]
+test-paths:     ["tests"]
+seed-paths:     ["seeds"]
+macro-paths:    ["macros"]
+snapshot-paths: ["snapshots"]
+
+# Where dbt writes things.
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# ┌─────────────────────────────────────────────────────────────────────┐
+# │ Model defaults                                                      │
+# │                                                                     │
+# │ The "+" prefix indicates a config that applies to all models below  │
+# │ that point in the tree. So everything under models/staging/ gets    │
+# │ materialized as a view and lands in dataset {target}_staging.       │
+# │ Everything under models/marts/ gets materialized as a table.        │
+# │                                                                     │
+# │ These can be overridden per-model using a {{ config(...) }} block   │
+# │ at the top of an SQL file.                                          │
+# └─────────────────────────────────────────────────────────────────────┘
+models:
+  f1_virtual_box:
+    staging:
+      +materialized: view
+      +schema: staging   # creates the dataset 'f1_marts_staging' in BQ
+    intermediate:
+      +materialized: table
+      +schema: intermediate  # creates the dataset 'f1_marts_intermediate' in BQ
+    marts:
+      +materialized: table
+      +schema: out  # creates the dataset 'f1_marts_out' in BQ

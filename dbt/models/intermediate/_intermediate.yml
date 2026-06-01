@@ -1,0 +1,51 @@
+version: 2
+
+models:
+  - name: int_driver_finish_date
+    description: Per-driver finish timestamp (last lap end or last telemetry)
+    columns:
+      - name: finish_date
+        description: When the driver crossed the line for the final time (NULL for retirees with no completed lap or telemetry)
+        tests:
+          - not_null:
+              config:
+                severity: warn
+
+  - name: int_session_bounds
+    description: Per session, MIN/MAX(Date) and winner_finish_date
+
+    columns:
+      - name: session_min
+        tests:
+          - not_null
+      - name: session_max
+        tests:
+          - not_null
+
+  - name: int_telemetry_with_eff_ahead
+    description: |
+      Telemetry with effective_ahead (bridge walked past finished drivers),
+      is_finished flag and is_last_sample_for_driver flag.
+
+  - name: int_authoritative_leader
+    description: |
+      Single authoritative race leader per (session_id, Date), chosen
+      via window-based running count of candidate samples.
+
+  - name: int_calculated_position
+    description: |
+      Live calculated_position per (session_id, Date, DriverNumber).
+      Incremental on session_id — new GPs build once and never reprocess.
+
+    columns:
+      - name: calculated_position
+        description: |
+          Live running order, INT64 nullable. NULL only for retirees
+          whose ClassifiedPosition is non-numeric (R/D/W/F/E).
+        tests:
+          # Loose bound — any plausible field size up to 30
+          - dbt_utils.accepted_range:
+              min_value: 1
+              max_value: 30
+              inclusive: true
+              where: "calculated_position is not null"

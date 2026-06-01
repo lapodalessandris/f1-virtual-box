@@ -1,0 +1,189 @@
+# ┌─────────────────────────────────────────────────────────────────────┐
+# │ Documentation and data tests for staging models.                    │
+# │                                                                     │
+# │ Same YAML schema as sources.yml, but targets dbt models instead of  │
+# │ raw external tables. Tests here guard against bugs introduced by    │
+# │ MY transformations (typos, bad casts, missed columns).              │
+# └─────────────────────────────────────────────────────────────────────┘
+
+version: 2
+
+models:
+  - name: stg_session_info
+    description: |
+      One row per F1 session. Grain = session_id.
+      All string-formatted dates from the scraper are parsed to native
+      DATE / TIMESTAMP types. Built on `source('f1_raw', 'session_info')`.
+
+    columns:
+      - name: session_id
+        description: "Canonical session key, e.g. '2026_Miami_Grand_Prix_R'."
+        data_tests:
+          - unique
+          - not_null
+
+      - name: year
+        description: "Championship year (INT64)."
+        data_tests:
+          - not_null
+
+      - name: round_number
+        description: "FastF1 RoundNumber. Renamed from raw `round` (SQL keyword)."
+        data_tests:
+          - not_null
+
+      - name: event_date
+        description: "Race day. Parsed from raw string."
+        data_tests:
+          - not_null
+
+      - name: event_format
+        description: "Weekend format from FastF1."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values:
+                - conventional
+                - sprint
+                - sprint_shootout
+                - sprint_qualifying
+                - testing
+
+      - name: session_name
+        description: "Session type. For our pipeline always 'Race'."
+        data_tests:
+          - accepted_values:
+              values: ['Race', 'Sprint', 'Qualifying',
+                       'Sprint Qualifying', 'Sprint Shootout',
+                       'Practice 1', 'Practice 2', 'Practice 3']
+  - name: stg_laps
+    description: "One row per lap per driver. Wide timing table."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+      - name: driver_number
+        data_tests:
+          - not_null
+      - name: lap_number
+        data_tests:
+          - not_null
+
+  - name: stg_results
+    description: "One row per (session, driver). Final classification."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+      - name: driver_number
+        data_tests:
+          - not_null
+
+  - name: stg_weather
+    description: "Weather time-series during the session."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+
+  - name: stg_race_control
+    description: "Race control message event log."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+
+  - name: stg_track_status
+    description: "Track status change events. Grain: (session_id, time_seconds)."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+
+  - name: stg_session_status
+    description: "Session-level state changes (Started/Finished/Finalised)."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+      - name: status
+        data_tests:
+          - not_null
+
+  - name: stg_season_schedule
+    description: |
+      Calendar of the year's events, pivoted to long form: one row per
+      (year, round_number, session_number).
+    columns:
+      - name: year
+        data_tests:
+          - not_null
+      - name: round_number
+        data_tests:
+          - not_null
+      - name: session_number
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: [1, 2, 3, 4, 5]
+              quote: false
+      - name: event_format
+        data_tests:
+          - accepted_values:
+              values:
+                - conventional
+                - sprint
+                - sprint_shootout
+                - sprint_qualifying
+                - testing
+
+  - name: stg_circuit_layout
+    description: "Polymorphic spatial markers on the circuit, discriminated by `type`."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+
+  - name: stg_circuit_animated
+    description: "Time-expanded circuit grid for animations. Heavy (~1.18M rows/race)."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+
+  - name: stg_telemetry
+    description: "Per-driver telemetry samples. Volume varies with downsample rate."
+    columns:
+      - name: session_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_session_info')
+              field: session_id
+      - name: driver_number
+        data_tests:
+          - not_null

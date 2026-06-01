@@ -1,0 +1,13 @@
+# dbt build artifacts — regenerated on every run
+target/
+dbt_packages/
+logs/
+
+# User-specific state files
+.user.yml
+
+# Python virtualenv
+.venv/
+
+# OS junk
+.DS_Store
